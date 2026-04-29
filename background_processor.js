@@ -58,7 +58,14 @@ const worker = new Worker("jobs", async (job) => {
 
     // 2. Extract Text (via PDF or Raw JSON)
     let rawText = appRecord.resumeText;
-    if (appRecord.filePath) {
+    if (!rawText && appRecord.resumeFile?.data) {
+      console.log(`[Worker] Extracting text from uploaded PDF: ${appRecord.resumeFile.originalName || "resume.pdf"}`);
+      const fileBuffer = Buffer.from(appRecord.resumeFile.data);
+      const pdfData = await pdfParse(fileBuffer);
+      rawText = pdfData.text;
+      appRecord.resumeText = rawText; // Cache extracted text for debugging/results.
+      appRecord.resumeFile = null; // Clear binary payload after parsing.
+    } else if (!rawText && appRecord.filePath) {
       console.log(`[Worker] Extracting text from PDF via disk: ${appRecord.filePath}`);
       const fileBuffer = fs.readFileSync(appRecord.filePath);
       const pdfData = await pdfParse(fileBuffer);
@@ -112,7 +119,7 @@ const worker = new Worker("jobs", async (job) => {
   } catch (err) {
     console.error(`[Worker] ❌ Task ${job.id} FAILED: ${err.message}`);
     // Update DB so the user knows it broke
-    await Application.findByIdAndUpdate(applicationId, { status: "failed" }).catch(()=>null);
+    await Application.findByIdAndUpdate(applicationId, { status: "failed", resumeFile: null }).catch(()=>null);
   }
 }, {
   connection: { url: process.env.REDIS_URL || "redis://localhost:6379" },

@@ -8,13 +8,27 @@
 
 const mongoose = require("mongoose");
 
+const ResumeFileSchema = new mongoose.Schema(
+  {
+    data: { type: Buffer, required: true },
+    contentType: { type: String, default: "application/pdf" },
+    originalName: { type: String, default: null },
+    size: { type: Number, default: null }
+  },
+  { _id: false }
+);
+
 const ApplicationSchema = new mongoose.Schema(
   {
     applicantName: { type: String, required: true, trim: true },
     email: { type: String, required: true, lowercase: true, trim: true },
     
-    // Reverted to local-disk path as storing buffers in Mongo is a memory vulnerability
+    // Legacy local-disk path support for older queued jobs/local-only deployments.
     filePath: { type: String, default: null },
+
+    // PDF payload for async workers in cloud deployments where services do not share disk.
+    // Multer caps this at 5 MB, keeping it safely under MongoDB's 16 MB document limit.
+    resumeFile: { type: ResumeFileSchema, default: null },
 
     // The raw Job Description text pasted by the recruiter (replaces hardcoded jobId)
     jobDescription: { type: String, required: true },
