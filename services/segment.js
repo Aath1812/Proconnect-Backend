@@ -7,11 +7,14 @@
  * Segmenting the text allows our scoring engine to apply Sectional Weights.
  */
 
-// Common headers found in resumes
+// Common headers found in resumes (Must be standalone lines or all caps)
 const SECTION_HEADERS = [
-  { key: "experience", regex: /\b(work\s+)?experience\b|\bemployment(\s+history)?\b/i },
-  { key: "skills", regex: /\bskills?\b|\btechnical\s+(skills?|proficiency)\b/i },
-  { key: "education", regex: /\beducation(al)?\b|\bacademic\b|\bqualifications?\b/i },
+  { key: "experience", regex: /^\s*(?:work\s+|professional\s+|employment\s+|relevant\s+|career\s+)?(?:experience|history|background)\s*:?\s*$/i, text: "EXPERIENCE" },
+  { key: "experience", regex: /^\s*(?:internship|internships|work\s+history|professional\s+summary|career\s+summary|summary\s+of\s+experience)\s*:?\s*$/i, text: "INTERNSHIP" },
+  { key: "skills",    regex: /^\s*(?:technical\s+|core\s+|key\s+|primary\s+)?skills?(?:\s+&\s+(?:technologies|tools|competencies))?\s*:?\s*$/i, text: "SKILLS" },
+  { key: "skills",    regex: /^\s*(?:technologies|tools\s*&\s*technologies|tech\s+stack|technical\s+expertise|competencies)\s*:?\s*$/i, text: "TECHNOLOGIES" },
+  { key: "education", regex: /^\s*(?:education(?:al)?|academic\s+(?:background|qualifications?)|qualifications?)\s*:?\s*$/i, text: "EDUCATION" },
+  { key: "projects",  regex: /^\s*(?:projects?|personal\s+projects?|key\s+projects?|notable\s+projects?|side\s+projects?|open[\s-]source)\s*:?\s*$/i, text: "PROJECTS" },
 ];
 
 function segment(cleanText) {
@@ -20,7 +23,7 @@ function segment(cleanText) {
   }
 
   const lines = cleanText.split("\n");
-  const sections = { experience: [], skills: [], education: [], other: [] };
+  const sections = { experience: [], skills: [], education: [], projects: [], other: [] };
   let activeSection = "other";
 
   for (const line of lines) {
@@ -28,9 +31,12 @@ function segment(cleanText) {
     if (!trimmed) continue;
 
     let isHeader = false;
-    for (const { key, regex } of SECTION_HEADERS) {
-      // If a relatively short line matches a header pattern, we swap active sections
-      if (trimmed.length < 80 && regex.test(trimmed)) {
+    for (const { key, regex, text } of SECTION_HEADERS) {
+      // If a relatively short line matches exactly, or is fully uppercase and matches the bucket key
+      const isExactlyRegex = regex.test(trimmed);
+      const isUpperCaseMatch = trimmed === trimmed.toUpperCase() && trimmed.includes(text) && trimmed.length < 50;
+      
+      if (isExactlyRegex || isUpperCaseMatch) {
         activeSection = key;
         isHeader = true;
         break;
@@ -48,6 +54,7 @@ function segment(cleanText) {
     experience: sections.experience.join(" "),
     skills: sections.skills.join(" "),
     education: sections.education.join(" "),
+    projects: sections.projects.join(" "),
     other: sections.other.join(" "),
   };
 }

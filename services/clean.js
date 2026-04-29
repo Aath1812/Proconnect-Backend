@@ -9,12 +9,12 @@
 
 // We protect these words so the cleaning regex doesn't destroy the "++" or ".js"
 const TECH_WHITELIST = [
-  { token: "C++", placeholder: "__CPLUS__" },
-  { token: "C#", placeholder: "__CSHARP__" },
-  { token: ".NET", placeholder: "__DOTNET__" },
-  { token: "Node.js", placeholder: "__NODEJS__" },
-  { token: "React.js", placeholder: "__REACTJS__" },
-  { token: "Vue.js", placeholder: "__VUEJS__" },
+  { token: "C++", placeholder: "CPLUSPLUSMAGIC" },
+  { token: "C#", placeholder: "CSHARPMAGIC" },
+  { token: ".NET", placeholder: "DOTNETMAGIC" },
+  { token: "Node.js", placeholder: "NODEJSMAGIC" },
+  { token: "React.js", placeholder: "REACTJSMAGIC" },
+  { token: "Vue.js", placeholder: "VUEJSMAGIC" },
 ];
 
 const PHONE_REGEX = /(\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/g;

@@ -5,11 +5,16 @@
  * Why it's needed: This handles incoming HTTP requests from the Front-End, 
  * manages authentication, accepts file uploads (Multer), and offloads 
  * heavy PDF parsing onto BullMQ so the server never "blocks" or freezes.
+ * 
+ * CHANGE: Removed hardcoded Job model. Now accepts raw Job Description text
+ * from the recruiter and passes it through to the Worker for dynamic analysis.
  */
 
 require("dotenv").config();
 const express = require("express");
 const multer = require("multer");
+const fs = require("fs");
+const path = require("path");
 const { Queue } = require("bullmq");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
@@ -18,7 +23,6 @@ const connectDB = require("./database");
 // --- MongoDB Models ---
 const User = require("./models/User");
 const Application = require("./models/Application");
-const Job = require("./models/Job");
 
 // --- Initialize App & Queue ---
 const app = express();
@@ -26,14 +30,29 @@ app.use(express.json());
 
 connectDB(); // Boot up database
 
+// Warn loudly if JWT_SECRET is not set — this is a security risk
+if (!process.env.JWT_SECRET) {
+  console.warn("[Gateway] ⚠️  WARNING: JWT_SECRET is not set in .env. Using insecure fallback. Set it before any public deployment.");
+}
+const JWT_SECRET = process.env.JWT_SECRET || "insecure-dev-secret-change-me";
+
 // Create the Message Broker queue connection
 const jobsQueue = new Queue("jobs", {
   connection: { url: process.env.REDIS_URL || "redis://localhost:6379" }
 });
 
-// Keep uploads in memory so the worker can read them from MongoDB across services.
+// Ensure uploads directory exists
+const uploadsDir = path.join(__dirname, "uploads");
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir);
+}
+
+// Save uploads to disk temporarily instead of choking MongoDB with buffers
 const upload = multer({ 
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, uploadsDir),
+    filename: (req, file, cb) => cb(null, Date.now() + "-" + file.originalname)
+  }),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
   fileFilter: (req, file, cb) => {
     if (file.mimetype === "application/pdf") cb(null, true);
@@ -43,30 +62,7 @@ const upload = multer({
 
 
 // ==========================================
-// 1. DATABASE SEEDING (Auto-creates the Answer Key)
-// ==========================================
-async function seedDefaultJob() {
-  const count = await Job.countDocuments();
-  if (count === 0) {
-    await Job.create({
-      title: "Backend Engineer",
-      threshold: 70, // Needs 70/100 to pass without AI help
-      keywords: [
-        { skill: "Node.js", weight: 3 },
-        { skill: "MongoDB", weight: 2 },
-        { skill: "Express", weight: 2 },
-        { skill: "REST", weight: 1 },
-        { skill: "Redis", weight: 2 }
-      ]
-    });
-    console.log("[Gateway] Database Seeded with Default Backend Engineer Job Key.");
-  }
-}
-seedDefaultJob();
-
-
-// ==========================================
-// 2. AUTHENTICATION (Register & Login)
+// 1. AUTHENTICATION (Register & Login)
 // ==========================================
 app.get("/health", (req, res) => {
   res.json({ status: "ok", service: "api" });
@@ -99,8 +95,8 @@ app.post("/api/v1/auth/login", async (req, res) => {
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
-    // Generate JWT Token valid for 1 hour
-    const token = jwt.sign({ sub: user._id, role: user.role }, process.env.JWT_SECRET || "secret", { expiresIn: "1h" });
+    // Generate JWT Token valid for 8 hours
+    const token = jwt.sign({ sub: user._id, role: user.role }, JWT_SECRET, { expiresIn: "8h" });
     
     res.json({ token, user: { id: user._id, name: user.name, email: user.email }});
   } catch (err) {
@@ -110,7 +106,7 @@ app.post("/api/v1/auth/login", async (req, res) => {
 
 
 // ==========================================
-// 3. SECURITY MIDDLEWARE 
+// 2. SECURITY MIDDLEWARE 
 // ==========================================
 function requireAuth(req, res, next) {
   const header = req.headers.authorization;
@@ -118,26 +114,36 @@ function requireAuth(req, res, next) {
 
   const token = header.split(" ")[1];
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || "secret");
+    const decoded = jwt.verify(token, JWT_SECRET);
     req.user = decoded; // Attach user info to the request
     next();
-  } catch {
+  } catch (err) {
+    // Distinguish between expired and invalid so the frontend can redirect to login
+    if (err.name === "TokenExpiredError") {
+      return res.status(401).json({ error: "Session expired. Please sign in again.", code: "token_expired" });
+    }
     res.status(401).json({ error: "Invalid token" });
   }
 }
 
 
 // ==========================================
-// 4. MAIN PIPELINE (Apply & Offload to Worker)
+// 3. MAIN PIPELINE (Apply & Offload to Worker)
 // ==========================================
 app.post("/api/v1/apply", requireAuth, upload.single("resume"), async (req, res) => {
   try {
-    const { applicantName, email, resumeText } = req.body;
+    const { applicantName, email, resumeText, jobDescription } = req.body;
     const file = req.file; 
 
     // We accept EITHER a PDF file OR raw text (useful for debugging)
     if (!file && !resumeText) {
       return res.status(400).json({ error: "Provide a PDF file or 'resumeText' payload." });
+    }
+    
+    if (!jobDescription || jobDescription.trim().length < 10) {
+      // If uploading file fails early, we should clean it up
+      if (file) fs.unlinkSync(file.path);
+      return res.status(400).json({ error: "A Job Description is required. Paste the JD text." });
     }
 
     // Step 1: Create a Pending Database Record immediately
@@ -145,30 +151,31 @@ app.post("/api/v1/apply", requireAuth, upload.single("resume"), async (req, res)
       applicantName,
       email,
       userId: req.user.sub,
-      filePath: null,
-      resumePdf: file ? {
-        data: file.buffer,
-        contentType: file.mimetype,
-        originalName: file.originalname
-      } : null,
+      jobDescription: jobDescription.trim(), // Store the raw JD text
+      filePath: file ? file.path : null, // Stored on local disk now
       resumeText: resumeText || null, // Raw text fallback
       status: "pending"
     });
 
-    // Step 2: Push the heavy task to BullMQ (Redis)
+    // Step 2: Push the heavy task to BullMQ (Redis) with Retry Logic -> DLQ
     const job = await jobsQueue.add("process-resume", {
       applicationId: appRecord._id
+    }, {
+      attempts: 3, // Retry up to 3 times on failure
+      backoff: { type: "exponential", delay: 1000 },
+      removeOnComplete: true, // Keep memory clean
+      removeOnFail: false // Acts as a Dead-Letter-Queue (DLQ) inside Redis
     });
 
     // Step 3: Update the record with the Queue Job ID
-    appRecord.jobId = job.id;
+    appRecord.queueJobId = job.id;
     await appRecord.save();
 
-    // Step 4: Respond IMMEDATELY (Non-blocking)
+    // Step 4: Respond IMMEDIATELY (Non-blocking) — HTTP 202 Accepted
     res.status(202).json({
       message: "Application queued for asynchronous processing.",
       applicationId: appRecord._id,
-      jobId: job.id
+      queueJobId: job.id
     });
 
   } catch (err) {
@@ -178,68 +185,58 @@ app.post("/api/v1/apply", requireAuth, upload.single("resume"), async (req, res)
 
 
 // ==========================================
-// 5. STATUS POLLING (Check background progress)
+// 4. STATUS STREAMING (SSE for real-time updates)
 // ==========================================
-app.get("/api/v1/status/:applicationId", requireAuth, async (req, res) => {
+app.get("/api/v1/status-stream/:applicationId", async (req, res) => {
+  const token = req.query.token;
+  if (!token) return res.status(401).json({ error: "Missing token" });
+
+  let decoded;
   try {
-    const appRecord = await Application.findById(req.params.applicationId);
-    if (!appRecord) return res.status(404).json({ error: "Application not found" });
-
-    // Only the user who created it can look at it!
-    if (appRecord.userId.toString() !== req.user.sub && req.user.role !== "recruiter") {
-      return res.status(403).json({ error: "Access denied" });
-    }
-
-    res.json({
-      applicationId: appRecord._id,
-      status: appRecord.status,
-      score: appRecord.score,
-      analysis: appRecord.analysis,
-      suggestions: appRecord.suggestions
-    });
+    decoded = jwt.verify(token, JWT_SECRET);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(401).json({ error: "Invalid or expired token" });
   }
-});
 
+  const { applicationId } = req.params;
 
-// ==========================================
-// 6. JOB MANAGEMENT (Optimistic Locking)
-// ==========================================
-app.put("/api/v1/jobs/:id", requireAuth, async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders();
+
   try {
-    const { id } = req.params;
-    const { keywords, threshold, version } = req.body;
+    const appRecord = await Application.findById(applicationId);
+    if (!appRecord) return res.status(404).end();
 
-    if (version === undefined) {
-      return res.status(400).json({ error: "Version number is required for optimistic locking." });
+    if (appRecord.userId.toString() !== decoded.sub && decoded.role !== "recruiter") {
+      return res.status(403).end();
     }
 
-    // Find the job but ALSO ensure the version matches what the client expects
-    const job = await Job.findOneAndUpdate(
-      { _id: id, __v: version },
-      { 
-        $set: { keywords, threshold },
-        $inc: { __v: 1 } // Increment version after a successful update
-      },
-      { new: true } // Return the updated document
-    );
-
-    if (!job) {
-      // If we couldn't find it with that version, someone else updated it (or it doesn't exist)
-      const existingJob = await Job.findById(id);
-      if (!existingJob) {
-        return res.status(404).json({ error: "Job not found." });
+    // Polling fallback to eliminate Pub/Sub race conditions
+    const interval = setInterval(async () => {
+      try {
+        const updated = await Application.findById(applicationId);
+        if (updated && (updated.status === "done" || updated.status === "failed")) {
+          res.write(`data: ${JSON.stringify(updated)}\n\n`);
+          clearInterval(interval);
+          res.end();
+        } else {
+          // Send keep-alive ping so proxy doesn't drop connection
+          res.write(":\n\n"); 
+        }
+      } catch (err) {
+        clearInterval(interval);
+        res.end();
       }
-      return res.status(409).json({ 
-        error: "Conflict: The job was updated by another recruiter. Please fetch the latest version and try again.",
-        currentVersion: existingJob.__v
-      });
-    }
+    }, 1500); // Check DB every 1.5 seconds
 
-    res.json({ message: "Job updated successfully", job });
+    req.on("close", () => {
+      clearInterval(interval);
+    });
+
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).end();
   }
 });
 

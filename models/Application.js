@@ -13,15 +13,11 @@ const ApplicationSchema = new mongoose.Schema(
     applicantName: { type: String, required: true, trim: true },
     email: { type: String, required: true, lowercase: true, trim: true },
     
-    // Legacy local-disk path used by older deployments.
+    // Reverted to local-disk path as storing buffers in Mongo is a memory vulnerability
     filePath: { type: String, default: null },
 
-    // Shared PDF payload for multi-service deployments such as Railway.
-    resumePdf: {
-      data: { type: Buffer, default: null },
-      contentType: { type: String, default: null },
-      originalName: { type: String, default: null }
-    },
+    // The raw Job Description text pasted by the recruiter (replaces hardcoded jobId)
+    jobDescription: { type: String, required: true },
     
     // The extracted text from the PDF (Populated by the worker)
     resumeText: { type: String, default: null },
@@ -37,10 +33,13 @@ const ApplicationSchema = new mongoose.Schema(
     score: { type: Number, default: null },
     
     // The BullMQ Task ID for debugging
-    jobId: { type: String, default: null },
+    queueJobId: { type: String, default: null },
 
     // Links this application to the User who submitted it
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+
+    // The dynamically extracted keywords from the JD (populated by the worker's AI extraction)
+    extractedKeywords: [{ skill: String, weight: Number }],
 
     // The breakdown of how the final score was calculated
     analysis: {
@@ -52,13 +51,13 @@ const ApplicationSchema = new mongoose.Schema(
       yearsOfExperience: { type: Number, default: 0 }
     },
 
-    // AI feedback from Gemini (Only generated if score is below passing threshold)
+    // AI feedback from Hugging Face (Always generated for actionable tips)
     suggestions: [String],
   },
   { timestamps: true }
 );
 
-// We index by jobId and status to make status polling extremely fast
-ApplicationSchema.index({ jobId: 1, status: 1 });
+// Index by status and userId for fast polling
+ApplicationSchema.index({ userId: 1, status: 1 });
 
 module.exports = mongoose.models.Application || mongoose.model("Application", ApplicationSchema);

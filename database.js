@@ -1,9 +1,8 @@
 /**
  * database.js
- * 
- * Purpose: Connects the application to MongoDB.
- * Why it's needed: We use MongoDB to store User data, Resume Metadata (URLs, scores), 
- * and Job Keywords. This file ensures we have a stable connection.
+ *
+ * Purpose: Establishes and exports the MongoDB connection.
+ * Called once by both api_gateway.js and background_processor.js on startup.
  */
 
 const mongoose = require("mongoose");
@@ -15,7 +14,7 @@ async function connectDB() {
     console.log(`[Database] MongoDB Connected: ${conn.connection.host}`);
   } catch (err) {
     console.error(`[Database] Connection Error: ${err.message}`);
-    process.exit(1); 
+    process.exit(1);
   }
 }
 

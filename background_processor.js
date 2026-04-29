@@ -16,11 +16,10 @@ const connectDB = require("./database");
 
 // --- Models & Services ---
 const Application = require("./models/Application");
-const Job = require("./models/Job");
 const clean = require("./services/clean");
 const segment = require("./services/segment");
 const score = require("./services/score");
-const suggest = require("./services/ai");
+const { extractKeywordsFromJD, suggest } = require("./services/ai");
 
 // Boot up MongoDB
 connectDB();
@@ -59,19 +58,14 @@ const worker = new Worker("jobs", async (job) => {
 
     // 2. Extract Text (via PDF or Raw JSON)
     let rawText = appRecord.resumeText;
-    if (appRecord.resumePdf && appRecord.resumePdf.data) {
-      console.log(`[Worker] Extracting text from PDF stored in MongoDB for application ${applicationId}`);
-      const fileBuffer = Buffer.from(appRecord.resumePdf.data);
-      const pdfData = await pdfParse(fileBuffer);
-      rawText = pdfData.text;
-      appRecord.resumeText = rawText; // Cache in DB for debugging
-      appRecord.resumePdf = null; // Drop binary payload after extraction to keep the record lean.
-    } else if (appRecord.filePath) {
-      console.log(`[Worker] Extracting text from PDF: ${appRecord.filePath}`);
+    if (appRecord.filePath) {
+      console.log(`[Worker] Extracting text from PDF via disk: ${appRecord.filePath}`);
       const fileBuffer = fs.readFileSync(appRecord.filePath);
       const pdfData = await pdfParse(fileBuffer);
       rawText = pdfData.text;
       appRecord.resumeText = rawText; // Cache in DB for debugging
+      // Cleanup the disk storage so we don't leak memory/disk space!
+      if (fs.existsSync(appRecord.filePath)) fs.unlinkSync(appRecord.filePath);
       appRecord.filePath = null;
     }
     
@@ -83,19 +77,33 @@ const worker = new Worker("jobs", async (job) => {
     // 4. Segment Text (Slice into Experience, Skills, Education)
     const textSegments = segment(activeText);
 
-    // 5. Score Resume (The Multi-Factor Algorithm)
-    const { finalScore, analysis } = await score(activeText, textSegments);
+    // 5. *** NEW: Dynamically extract keywords from the recruiter's JD using AI ***
+    console.log("[Worker] Extracting keywords from Job Description via AI...");
+    const dynamicKeywords = await extractKeywordsFromJD(appRecord.jobDescription);
+    appRecord.extractedKeywords = dynamicKeywords;
+
+    // Guard: if the JD contained no real technical requirements, reject early
+    if (!dynamicKeywords || dynamicKeywords.length === 0) {
+      console.warn("[Worker] ⚠️  No skills found in JD. The pasted text is not a valid Job Description.");
+      appRecord.status = "failed";
+      appRecord.suggestions = ["The Job Description you pasted does not appear to contain any specific requirements. Please paste a real job posting with specific skills or requirements mentioned."];
+      await appRecord.save();
+      console.log(`[Worker] Task ${job.id} marked as failed: invalid JD.`);
+      return;
+    }
+
+    // 6. Score Resume (The Multi-Factor Algorithm) using dynamic keywords
+    const { finalScore, analysis } = await score(activeText, textSegments, dynamicKeywords);
     appRecord.score = finalScore;
     appRecord.analysis = analysis;
 
     console.log(`[Worker] Score generated: ${finalScore}/100.`);
 
-    // 6. Gemini AI Assistance (Proxy)
-    // We ALWAYS call Gemini now. If the score is high, it suggests how to get a perfect 100.
-    console.log(`[Worker] Score generated: ${finalScore}/100. Triggering AI Suggestions to maximize score...`);
+    // 7. AI Feedback (Always generate actionable suggestions)
+    console.log(`[Worker] Generating AI feedback suggestions...`);
     appRecord.suggestions = await suggest(analysis, finalScore);
 
-    // 7. Save Final Results
+    // 8. Save Final Results
     appRecord.status = "done";
     await appRecord.save();
 
