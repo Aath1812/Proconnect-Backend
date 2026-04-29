@@ -13,8 +13,6 @@
 require("dotenv").config();
 const express = require("express");
 const multer = require("multer");
-const fs = require("fs");
-const path = require("path");
 const { Queue } = require("bullmq");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
@@ -41,18 +39,10 @@ const jobsQueue = new Queue("jobs", {
   connection: { url: process.env.REDIS_URL || "redis://localhost:6379" }
 });
 
-// Ensure uploads directory exists
-const uploadsDir = path.join(__dirname, "uploads");
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir);
-}
-
-// Save uploads to disk temporarily instead of choking MongoDB with buffers
+// Keep uploads in memory only long enough to persist them for the worker.
+// Railway API/worker services do not share a filesystem, so local disk paths break there.
 const upload = multer({ 
-  storage: multer.diskStorage({
-    destination: (req, file, cb) => cb(null, uploadsDir),
-    filename: (req, file, cb) => cb(null, Date.now() + "-" + file.originalname)
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
   fileFilter: (req, file, cb) => {
     if (file.mimetype === "application/pdf") cb(null, true);
@@ -141,8 +131,6 @@ app.post("/api/v1/apply", requireAuth, upload.single("resume"), async (req, res)
     }
     
     if (!jobDescription || jobDescription.trim().length < 10) {
-      // If uploading file fails early, we should clean it up
-      if (file) fs.unlinkSync(file.path);
       return res.status(400).json({ error: "A Job Description is required. Paste the JD text." });
     }
 
@@ -152,7 +140,12 @@ app.post("/api/v1/apply", requireAuth, upload.single("resume"), async (req, res)
       email,
       userId: req.user.sub,
       jobDescription: jobDescription.trim(), // Store the raw JD text
-      filePath: file ? file.path : null, // Stored on local disk now
+      resumeFile: file ? {
+        data: file.buffer,
+        contentType: file.mimetype,
+        originalName: file.originalname,
+        size: file.size
+      } : null,
       resumeText: resumeText || null, // Raw text fallback
       status: "pending"
     });
